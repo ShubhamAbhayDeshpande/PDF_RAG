@@ -32,6 +32,19 @@ from pdf_extractor import pdf_parser
 from chunker import chunker
 from embedder import embedder
 
+# Imports for LangFuse
+import uuid
+from dotenv import load_dotenv
+load_dotenv()
+
+from langfuse import get_client, propagate_attributes
+from openinference.instrumentation.google_genai import GoogleGenAIInstrumentor
+
+# Trace Gemini calls
+GoogleGenAIInstrumentor().instrument()
+langfuse = get_client()
+SESSION_ID = str(uuid.uuid4()) # One session per app launch
+
 # Helpers
 
 def open_file_with_default_app(path):
@@ -163,7 +176,11 @@ class RAGApp:
         #     # raise RuntimeError("chroma collection not found. Build the collection first (run test_main.py or ensure chroma_db exists).")
         #     self._make_dataset_first()
 
-        answer, documents = self._retrieve_and_call_llm(question)
+        # answer, documents = self._retrieve_and_call_llm(question)
+        with propagate_attributes(session_id=SESSION_ID, tags=["rag-gui"]):
+            with langfuse.start_as_current_observation(as_type="span", name="rag_question", input=question) as span:
+                answer, documents = self._retrieve_and_call_llm(question)
+                span.update(output=answer)
 
         # update UI with retrieved context and answer
         self.root.after(0, lambda: self._update_context_display(documents))
@@ -172,14 +189,24 @@ class RAGApp:
 
     def _retrieve_and_call_llm(self, question):
 
-        # 1. compute embedding for query
-        query_emb = self.retriever.query_embedding(question)
+        # Compute embeddings for query and query collection
+        with langfuse.start_as_current_observation(as_type="retriever", name="chroma-retrieval", input=question) as span:
+            query_emb = self.retriever.query_embedding(question)
+            result = self.collection.query(query_embeddings=query_emb, n_results=5)
+            span.update(output=[
+                {"text": t, "metadata": m, "distance": d}
+                for t, m, d in zip(result["documents"][0], result["metadatas"][0], result["distances"][0])
+            ])
 
-        # 2. query collection
-        result = self.collection.query(
-            query_embeddings=query_emb,
-            n_results=5
-        )
+
+        # # 1. compute embedding for query
+        # query_emb = self.retriever.query_embedding(question)
+
+        # # 2. query collection
+        # result = self.collection.query(
+        #     query_embeddings=query_emb,
+        #     n_results=5
+        # )
 
         output_document_lst = result.get("documents") or []
         # Build a context string similar to test_main.py
@@ -289,3 +316,4 @@ if __name__ == "__main__":
     root = tk.Tk()
     app = RAGApp(root)
     root.mainloop()
+    langfuse.flush()
